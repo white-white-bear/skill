@@ -84,6 +84,23 @@ ipa render job.json --chapters 1 --out sample.pdf
 
 **拿到确认之后再渲染全书。** 版式返工比换素材贵得多。
 
+## 另一种用法：给已有文档加注
+
+上面的线是从音频**生成**一本书。如果文档已经定稿、翻译过、甚至已经排好版，
+只想要一层音标、**原文一个字都不能动**，别走 `run`——走 `attach`：
+
+```bash
+ipa attach --audio 听证会.m4a --timed 实录.json --out ann.json
+```
+
+- 输入两种：词级 units（音高实测）或句级 lines（词内时间摊分，音高是推的）
+- 只做 align → annotate，不建 job、不分章、不排版
+- 同时写 `ann.report.json`：命中率、**字符级回拼校验**、基线、警告
+- 退出码 15 = 回拼不一致，说明排版器吞了字
+- 在自己的 reportlab 文档里用 `from ipa_study.render import WordRow`
+
+细则见 [references/attach.md](references/attach.md)。
+
 ## 参考文档
 
 | 文件 | 什么时候读 |
@@ -97,4 +114,5 @@ ipa render job.json --chapters 1 --out sample.pdf
 | [references/rendering.md](references/rendering.md) | 版式参数、字体解析、功能开关 |
 | [references/prompts.md](references/prompts.md) | 加标点、定边界、写章节文案的提示词 |
 | [references/acceptance.md](references/acceptance.md) | 回归分层与各项指标阈值 |
+| [references/attach.md](references/attach.md) | 给已有文档加注：输入格式、回拼校验、WordRow |
 | [references/troubleshooting.md](references/troubleshooting.md) | 串章、吞词、缺字、内存 |

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ipa-study"
-version = "0.1.0"
+version = "0.2.0"
 description = "逐词行间注发音精读 PDF 生成线"
 requires-python = ">=3.10"
 dependencies = [

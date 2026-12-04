@@ -265,3 +265,78 @@ def timing_report(units) -> dict:
     tot = sum(c.values()) or 1
     return {"voiced": c["voiced"], "distributed": c["distributed"],
             "distributed_ratio": round(c["distributed"] / tot, 4)}
+
+
+# ---------------------------------------------------------------- 窗口化
+
+def windows(units, window_sec: float):
+    """按句首切窗口，句子不跨窗。返回 [(t0, t1, [句...])]。
+
+    长素材整段建 Track 会占掉 GB 级内存（22.05 kHz 的 float64），而且
+    Praat 在一次调用里扫完几小时音频慢得离谱。切开以后每窗单独建 Track。
+
+    为什么可以切：H/M/L 用的是 rel_st = st - 句内中位，st = 12·log2(f0/base)，
+    base 是各窗自己的中位基频 —— 相减时抵消。所以跨窗拼接不会错档。
+    受影响的是 main_f0 / main_st 这类绝对值，按窗基线看即可。
+    """
+    sents = [s for p in units for s in p["sents"] if s.get("words")]
+    if not sents:
+        return []
+    sents.sort(key=lambda s: s["words"][0]["start"])
+    out, cur, start = [], [], sents[0]["words"][0]["start"]
+    for s in sents:
+        if cur and s["words"][0]["start"] - start > window_sec:
+            out.append(cur)
+            cur, start = [], s["words"][0]["start"]
+        cur.append(s)
+    if cur:
+        out.append(cur)
+    return [(c[0]["words"][0]["start"],
+             max(s["words"][-1]["end"] for s in c), c) for c in out]
+
+
+def annotate_windowed(units, wav22, cfg=None, window_sec: float = 1800.0,
+                      tmpdir=None, make_track=None, on_window=None):
+    """分段建 Track 后标注，按句分窗，逐窗把结果写回原来的词。
+
+    返回每个窗口的基频中位（Hz）。只有一个窗口时行为与 annotate() 完全一致。
+    """
+    import os
+    from pathlib import Path
+
+    from . import audio as A
+
+    dur = max((s["words"][-1]["end"] for p in units for s in p["sents"] if s.get("words")),
+              default=0.0)
+    if window_sec <= 0 or dur <= window_sec * 1.2:
+        if make_track is None:
+            from . import acoustics
+            make_track = acoustics.Track
+        track = make_track(wav22)
+        annotate(units, track, cfg)
+        return [track.base]
+
+    if make_track is None:
+        from . import acoustics
+        make_track = acoustics.Track
+    tmpdir = Path(tmpdir or (Path(wav22).parent / "win"))
+    tmpdir.mkdir(parents=True, exist_ok=True)
+    bases = []
+    for k, (a, b, sents) in enumerate(windows(units, window_sec)):
+        f = A.slice_wav(wav22, tmpdir / f"w{k:02d}.wav", a, b - a, rate=22050)
+        track = make_track(f)
+        bases.append(track.base)
+        sub = []
+        for s in sents:
+            ws = [dict(w, start=round(w["start"] - a, 3), end=round(w["end"] - a, 3))
+                  for w in s["words"]]
+            sub.append({"para": 0, "sents": [dict(s, words=ws)]})
+        annotate(sub, track, cfg)
+        for s, p in zip(sents, sub):
+            for w0, w1 in zip(s["words"], p["sents"][0]["words"]):
+                st, en = w0["start"], w0["end"]
+                w0.update(w1)
+                w0["start"], w0["end"] = st, en
+        if on_window:
+            on_window(k + 1, a, b, track.base)
+    return bases

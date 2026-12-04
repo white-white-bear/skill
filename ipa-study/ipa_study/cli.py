@@ -17,6 +17,7 @@ from .config import Job, JobError
 # 退出码约定
 OK, CONFIG_ERROR = 0, 2
 GATE_CHAPTERIZE, GATE_SEGMENT, GATE_LEXICON, GATE_ALIGN, GATE_QA = 10, 11, 12, 13, 14
+GATE_ATTACH = 15       # 加注模式下原文回拼不一致：宁可停下也不许悄悄改字
 
 
 def _err(msg: str, code: int = CONFIG_ERROR) -> int:
@@ -417,18 +418,26 @@ def cmd_align(a) -> int:
 # ---------------------------------------------------------------- annotate
 
 def cmd_annotate(a) -> int:
-    from . import annotate, acoustics
+    from . import annotate
     from .state import State
     job = Job.load(a.job)
     _, w22 = _wavs(job)
     if not w22.exists():
         return _err("先跑 prep")
 
-    track = acoustics.Track(w22)
-    acoustics.save_baseline(job, track)
-    print(f"说话人基线 {track.base:.1f} Hz")
+    # 窗口长度：显式参数 > job 配置 > 自动（超过一小时才切）
+    window = getattr(a, "window", None)
+    if window is None:
+        cfg_win = job.raw.get("annotate", {}).get("window_sec")
+        window = float(cfg_win) if cfg_win else 0.0
+    else:
+        window = float(window)
+    if not window and (job.duration or 0) > 3600:
+        window = 1800.0
+        print(f"音频 {job.duration / 60:.0f} 分钟，自动按 {window:.0f}s 分窗测量")
 
     targets = a.chapters.split(",") if getattr(a, "chapters", None) else None
+    bases = []
     for ch in job.chapters:
         if targets and str(ch.id) not in targets:
             continue
@@ -436,7 +445,15 @@ def cmd_annotate(a) -> int:
         if not p.exists():
             continue
         units = json.loads(p.read_text(encoding="utf-8"))
-        annotate.annotate(units, track, job.annotate_cfg)
+
+        def _report(k, t0, t1, base):
+            print(f"    窗口 {k} {t0:7.1f}–{t1:7.1f}s 基线 {base:.1f} Hz")
+
+        ch_bases = annotate.annotate_windowed(
+            units, w22, job.annotate_cfg, window,
+            tmpdir=job.data_dir / "win" / f"ch{ch.id:02d}",
+            on_window=_report if window else None)
+        bases += ch_bases
         out = job.data_dir / f"ch{ch.id:02d}_ann.json"
         json.dump(units, open(out, "w", encoding="utf-8"),
                   ensure_ascii=False, indent=1)
@@ -445,8 +462,40 @@ def cmd_annotate(a) -> int:
         print(f"  第 {ch.id:02d} 章 词 {len(ws):5d} 强读 {sum(w['accent'] for w in ws):4d}"
               f" · 摊分配时 {tr['distributed_ratio']:.1%}")
         State(job).write("annotate", ch.id, [out])
-    job.raw["annotate"]["baseline_f0"] = round(track.base, 1)
+
+    if not bases:
+        return _err("没有可标注的章节")
+    lo, hi = min(bases), max(bases)
+    # 多名说话人时基线会拉开。H/M/L 用句内中位，不受影响；但这里要让人看见
+    if hi / max(lo, 1e-6) > 1.35:
+        print(f"说话人基线 {lo:.1f}–{hi:.1f} Hz：检测到多名说话人。"
+              f"H/M/L 以句内中位为准，不受基线差异影响；页上若印绝对值，按窗基线读。")
+    else:
+        print(f"说话人基线 {lo:.1f} Hz")
+    job.raw["annotate"]["baseline_f0"] = round(sorted(bases)[len(bases) // 2], 1)
+    job.raw["annotate"]["baseline_windows"] = [round(b, 1) for b in bases]
     job.save()
+    return OK
+
+
+# ---------------------------------------------------------------- attach
+
+def cmd_attach(a) -> int:
+    """给已定稿的文稿加注，不改原文、不重排版。"""
+    from . import attach
+    window = a.window if a.window is not None else 0.0
+    try:
+        rep = attach.run(a.audio, a.timed, a.out, window=window,
+                         work_dir=a.work, cfg=None, log=print)
+    except FileNotFoundError as e:
+        return _err(f"文件不存在：{e}")
+    except ValueError as e:
+        return _err(str(e))
+    print(attach.summarize(rep))
+    print(f"标注 → {a.out}\n报告 → {Path(a.out).with_suffix('.report.json')}")
+    if rep["text"]["mismatched"]:
+        print("回拼不一致：先修排版器，别带着这个问题出书", file=sys.stderr)
+        return GATE_ATTACH
     return OK
 
 
@@ -712,14 +761,31 @@ def cmd_run(a) -> int:
 
 # ---------------------------------------------------------------- qa
 
+def pick_pdf(out_dir, explicit=None):
+    """选要比对的 PDF。
+
+    目录里有多个 PDF 是常态（样张 + 全书），按文件名字典序取第一个会拿样张
+    去比全书标注，报出一堆"末词没出现在 PDF 里"的假故障。有多个时取最新
+    写入的那个，并把选了哪个打出来。
+    """
+    if explicit:
+        return Path(explicit)
+    pdfs = sorted(Path(out_dir).glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not pdfs:
+        return None
+    if len(pdfs) > 1:
+        print(f"目录里有 {len(pdfs)} 个 PDF，取最新的 {pdfs[0].name}"
+              f"（其余可用 --pdf 指定）")
+    return pdfs[0]
+
+
 def cmd_qa(a) -> int:
     from . import qa
     job = Job.load(a.job)
     units = _load_units(job)
     if not units:
         return _err("没有可验收的标注结果")
-    pdf = Path(a.pdf) if a.pdf else next(
-        (p for p in sorted(job.out_dir.glob("*.pdf"))), None)
+    pdf = pick_pdf(job.out_dir, a.pdf)
     rep = qa.run(job, units, pdf)
     print(json.dumps({k: v for k, v in rep.items()}, ensure_ascii=False, indent=2))
     return OK if not rep["problems"] else GATE_QA
@@ -800,7 +866,19 @@ def build_parser() -> argparse.ArgumentParser:
     q = sub.add_parser("annotate", help="声学与音系标注")
     q.add_argument("job")
     q.add_argument("--chapters", help="只处理这几章，逗号分隔")
+    q.add_argument("--window", type=float,
+                   help="按多少秒分窗建 Track（0=整段；超过一小时的音频自动 1800）")
     q.set_defaults(func=cmd_annotate)
+
+    q = sub.add_parser("attach", help="给已定稿的文稿加注（不重排版、不改原文）")
+    q.add_argument("--audio", required=True, help="音频文件")
+    q.add_argument("--timed", required=True,
+                   help="时间化文本：units（含 sents）或 lines（含 text/start/end）")
+    q.add_argument("--out", required=True, help="输出标注 JSON")
+    q.add_argument("--window", type=float, default=None,
+                   help="分窗秒数，默认整段")
+    q.add_argument("--work", help="放中间音频的目录")
+    q.set_defaults(func=cmd_attach)
 
     q = sub.add_parser("chapterize", help="自动分章候选 + 复核包")
     q.add_argument("job")

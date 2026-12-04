@@ -99,6 +99,25 @@ ipa profile job.json --apply
 ipa render job.json --chapters 1 --out 样张.pdf
 ```
 
+## 只想要一层音标，不改原文
+
+文档已经校对、翻译、甚至排好版了，只想在每个英文词上方加音标，**一个字都不能动**？
+别走 `run`——它会把文稿拆开重排。走 `attach`：
+
+```bash
+ipa attach --audio 听证会.m4a --timed 实录.json --out ann.json
+```
+
+- 输入可以是词级 units（音高实测），也可以只有句子起止时间（词内时间按音素摊分，
+  报告里会标明"音高不是实测证据"）
+- 只做 align → annotate，不建 job、不分章、不排版
+- 附带**字符级回拼校验**：把词拼回原句逐字比，不一致就退出码 15——
+  这是"原文没被改动"唯一能拿出来的证据
+- 排版侧用 `from ipa_study.render import WordRow`：一个不依赖本书骨架的 reportlab
+  Flowable，塞进你自己的文档就行
+
+见 [`references/attach.md`](references/attach.md)。
+
 ## 这个项目真正想留下的东西
 
 代码是其次。三件事才是：
@@ -124,6 +143,7 @@ ipa render job.json --chapters 1 --out 样张.pdf
 
 ```bash
 python tests/test_golden.py    # 15 项
+python tests/test_attach.py    # 8 项：加注模式与 WordRow
 ```
 
 **没有验证的**：ASR 本身的听错没有逐句人耳核对。314 句里自动能修的边界错位都修了，
@@ -133,10 +153,10 @@ python tests/test_golden.py    # 15 项
 
 ```
 SKILL.md              入口（100 行），决定什么时候读哪份文档
-references/           10 份说明书
-ipa_study/            28 个模块：CLI、各阶段、排版引擎
+references/           11 份说明书
+ipa_study/            30 个模块：CLI、各阶段、排版引擎、加注
 examples/steve-jobs/  回归测试夹具（仅第 1 章）
-tests/                15 项测试
+tests/                23 项测试
 docs/                 README 用图
 ```
 
